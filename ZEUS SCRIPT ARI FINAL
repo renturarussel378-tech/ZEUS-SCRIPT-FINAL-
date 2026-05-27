@@ -1,0 +1,549 @@
+--==========================================================--
+-- Zeus SYSTEM (ATOMIC ORBITAL)
+-- Smooth chase • Atomic orbital movement • Noclip • Auto repeat
+-- Commands:
+-- zeus idle
+-- zeus stop
+-- zeus attack <name>
+-- zeus height <number>
+-- zeus immune <name>
+-- zeus unimmune <name>
+-- zeus block on/off
+-- zeus reset
+-- zeus predict on/off
+-- zeus loopkill <name>
+-- zeus unloopkill
+-- zeus destroy <name>
+-- zeus destroyradius <number>
+-- zeus destroyspeed <number>
+-- zeus orbitradius <number>    -- set orbital radius
+-- zeus orbitspeed <number>     -- set orbital speed
+-- zeus help
+--==========================================================--
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+local parentPlayer = player
+local followConnection = nil
+-- States
+local mode = "idle"
+local attackTarget = nil
+local panicMode = false
+-- Settings
+local FLOAT_HEIGHT = 30
+local MOVE_STEP = 6
+local HITBOX_SIZE = 50
+local BLOCK_ENABLED = true
+local PREDICT_ENABLED = false
+local PREDICT_FACTOR = 0.18
+local loopKillTargetName = nil
+-- Destroy Settings
+local destroyTarget = nil
+local DESTROY_RADIUS = 20
+local DESTROY_SPEED = 0.1
+local destroyMode = false
+-- Atomic Orbital Settings
+local ORBIT_RADIUS = 14          -- base radius of the orbital path
+local ORBIT_HEIGHT_AMP = 6       -- vertical amplitude (atomic orbital wobble)
+local ORBIT_SPEED = 3.0          -- angular speed (radians per second)
+local ORBIT_ANGLE = 0            -- current angle for XZ plane
+local ORBIT_PHASE = 0            -- current phase for Y axis (different frequency)
+local ORBIT_MULT = 1.6           -- frequency multiplier for Y axis (makes figure-8/cloud)
+-- Internal
+local lastCommand = nil
+local immunePlayers = {}
+local resetUsed = false
+local lastHealth = nil
+local m1Count = 0
+--==========================================================--
+-- CHAT SYSTEM
+--==========================================================--
+local TextChatService = cloneref(game:GetService("TextChatService"))
+local isLegacyChat = TextChatService.ChatVersion == Enum.ChatVersion.LegacyChatService
+local function chat(msg)
+    if not isLegacyChat then
+        TextChatService.TextChannels.RBXGeneral:SendAsync(msg)
+    else
+        ReplicatedStorage.DefaultChatSystemChatEvents.SayMessageRequest:FireServer(msg, "All")
+    end
+end
+-- Assigners
+local assigners = {
+    ["Rip_lui2301"] = true,
+    ["dv_eren03"] = true,
+}
+assigners[player.Name] = true
+chat("😈 [Zeus] Parent = "..player.DisplayName.." online ✅")
+--==========================================================--
+-- PLAYER FIND
+--==========================================================--
+local function findPlayerByFuzzy(str)
+    str = str:lower()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.DisplayName:lower():find(str) or plr.Name:lower():find(str) then
+            return plr
+        end
+    end
+    return nil
+end
+--==========================================================--
+-- NOCLIP
+--==========================================================--
+RunService.Stepped:Connect(function()
+    local char = player.Character
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = false
+        end
+    end
+end)
+--==========================================================--
+-- HITBOX CONTROL
+--==========================================================--
+local function updateHitboxes()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr.Character
+        if char and char:FindFirstChild("HumanoidRootPart") then
+            if plr ~= parentPlayer and not immunePlayers[plr] and not assigners[plr.Name] then
+                char.HumanoidRootPart.Size = Vector3.new(HITBOX_SIZE,HITBOX_SIZE,HITBOX_SIZE)
+            else
+                char.HumanoidRootPart.Size = Vector3.new(2,2,1)
+            end
+        end
+    end
+end
+--==========================================================--
+-- SMOOTH MOVE
+--==========================================================--
+local function smoothMove(hrp, targetPos)
+    local dir = targetPos - hrp.Position
+    local mag = dir.Magnitude
+    if mag < 0.01 then return end
+    dir = dir.Unit
+    local step = math.min(MOVE_STEP, mag)
+    local newPos = hrp.Position + dir * step
+    newPos = Vector3.new(newPos.X, targetPos.Y, newPos.Z)
+    hrp.CFrame = CFrame.new(newPos)
+end
+--==========================================================--
+-- PREDICTION
+--==========================================================--
+local function getPredictedPosition(targetHRP)
+    if not PREDICT_ENABLED then
+        return targetHRP.Position
+    end
+    local velocity = targetHRP.Velocity
+    return targetHRP.Position + (velocity * PREDICT_FACTOR)
+end
+--==========================================================--
+-- ATOMIC ORBITAL POSITION
+-- Returns world position to orbit around target's root part
+-- Creates a 3D Lissajous curve: x = R*cos(θ), z = R*sin(θ), y = A*sin(φ)
+-- φ moves at a different speed to make the orbit look like an atomic orbital
+--==========================================================--
+local function getAtomicOrbitPosition(targetHRP, dt)
+    -- Update orbital angles with time delta
+    ORBIT_ANGLE = ORBIT_ANGLE + ORBIT_SPEED * dt
+    ORBIT_PHASE = ORBIT_PHASE + ORBIT_SPEED * ORBIT_MULT * dt
+    -- Wrap angles to avoid huge numbers
+    if ORBIT_ANGLE > math.pi*2 then ORBIT_ANGLE = ORBIT_ANGLE - math.pi*2 end
+    if ORBIT_PHASE > math.pi*2 then ORBIT_PHASE = ORBIT_PHASE - math.pi*2 end
+    
+    local targetPos = targetHRP.Position
+    -- Compute orbital offset relative to target
+    local xOff = math.cos(ORBIT_ANGLE) * ORBIT_RADIUS
+    local zOff = math.sin(ORBIT_ANGLE) * ORBIT_RADIUS
+    local yOff = math.sin(ORBIT_PHASE) * ORBIT_HEIGHT_AMP
+    
+    -- Target orbit center is target's position + float height
+    local centerY = targetPos.Y + FLOAT_HEIGHT
+    return Vector3.new(targetPos.X + xOff, centerY + yOff, targetPos.Z + zOff)
+end
+--==========================================================--
+-- DAMAGE PANIC
+--==========================================================--
+local function attachDamageListener()
+    local char = player.Character
+    if not char then return end
+    local humanoid = char:FindFirstChildWhichIsA("Humanoid")
+    if not humanoid then return end
+    lastHealth = humanoid.Health
+    humanoid.HealthChanged:Connect(function(newHealth)
+        if newHealth < lastHealth and not panicMode then
+            panicMode = true
+            local startTime = tick()
+            local myHRP = char:FindFirstChild("HumanoidRootPart")
+            local connection
+            connection = RunService.Heartbeat:Connect(function()
+                if tick() - startTime > 4 then
+                    panicMode = false
+                    connection:Disconnect()
+                    return
+                end
+                if myHRP then
+                    local randX = math.random(-10,10)
+                    local randZ = math.random(-10,10)
+                    local randY = FLOAT_HEIGHT
+                    myHRP.CFrame = CFrame.new(myHRP.Position + Vector3.new(randX, randY, randZ))
+                end
+            end)
+        end
+        lastHealth = newHealth
+    end)
+end
+--==========================================================--
+-- DESTROY FUNCTION (with atomic orbital)
+--==========================================================--
+local function getTargetPosition(target)
+    if target and target.Character then
+        local hrp = target.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            return hrp.Position
+        end
+    end
+    return nil
+end
+local function destroyTargetPlayer(dt)
+    if not destroyTarget then return end
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local tHRP = destroyTarget.Character and destroyTarget.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp or not tHRP then return end
+    
+    -- Use atomic orbital instead of simple circle
+    local orbitPos = getAtomicOrbitPosition(tHRP, dt)
+    smoothMove(hrp, orbitPos)
+    
+    -- Attack target
+    if not immunePlayers[destroyTarget] then
+        pcall(function()
+            for i=1,2 do
+                ReplicatedStorage.CombatRemote:FireServer("M1")
+                task.wait(0.03)
+                ReplicatedStorage.CombatRemote:FireServer("M2")
+                task.wait(0.03)
+            end
+            if BLOCK_ENABLED then
+                ReplicatedStorage.CombatRemote:FireServer("Block")
+            end
+        end)
+    end
+end
+--==========================================================--
+-- FOLLOW LOOP
+--==========================================================--
+local lastTick = tick()
+local function startFollowing()
+    if followConnection then followConnection:Disconnect() end
+    followConnection = RunService.Heartbeat:Connect(function()
+        local now = tick()
+        local dt = now - lastTick
+        lastTick = now
+        -- Cap dt to avoid huge jumps
+        if dt > 0.1 then dt = 0.1 end
+        
+        if panicMode then return end
+        
+        local char = player.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        
+        updateHitboxes()
+        
+        -- DESTROY MODE
+        if mode == "destroy" and destroyTarget then
+            destroyTargetPlayer(dt)
+            task.wait(DESTROY_SPEED)
+            return
+        end
+        
+        -- ATTACK MODE (also uses atomic orbital)
+        if mode == "attack" and attackTarget then
+            local tChar = attackTarget.Character
+            if tChar and tChar:FindFirstChild("HumanoidRootPart") then
+                local tHRP = tChar.HumanoidRootPart
+                -- Predicted position if enabled
+                local targetPos = tHRP.Position
+                if PREDICT_ENABLED then
+                    targetPos = getPredictedPosition(tHRP)
+                end
+                -- Override with atomic orbital around the target's root part
+                -- We temporarily adjust ORBIT_RADIUS based on DESTROY_RADIUS if in destroy? No, keep separate.
+                local orbitPos = getAtomicOrbitPosition(tHRP, dt)
+                smoothMove(hrp, orbitPos)
+                pcall(function()
+                    ReplicatedStorage.CombatRemote:FireServer("M1")
+                    m1Count += 1
+                    task.wait(0.05)
+                    if m1Count >= 5 then
+                        ReplicatedStorage.CombatRemote:FireServer("M2")
+                        m1Count = 0
+                    end
+                    if BLOCK_ENABLED then
+                        ReplicatedStorage.CombatRemote:FireServer("Block")
+                    end
+                end)
+            end
+            return
+        end
+        
+        -- IDLE MODE
+        if mode == "idle" and parentPlayer.Character then
+            local pHRP = parentPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if pHRP then
+                smoothMove(hrp, pHRP.Position + Vector3.new(0, FLOAT_HEIGHT, 8))
+            end
+        end
+    end)
+end
+local function stopFollowing()
+    if followConnection then followConnection:Disconnect() end
+    followConnection = nil
+    mode = "stop"
+    attackTarget = nil
+    destroyTarget = nil
+end
+--==========================================================--
+-- COMMAND HANDLER
+--==========================================================--
+local function runCommand(cmd)
+    lastCommand = cmd
+    if cmd.type=="idle" then
+        mode="idle"
+        startFollowing()
+        chat("😈 [Zeus] Idling")
+    elseif cmd.type=="attack" then
+        mode="attack"
+        attackTarget = cmd.target
+        loopKillTargetName = cmd.target.Name
+        -- Reset orbital angles for fresh pattern
+        ORBIT_ANGLE = 0
+        ORBIT_PHASE = 0
+        startFollowing()
+        chat("🔥 [Zeus] Attacking "..cmd.target.DisplayName.." (Atomic Orbital)")
+    elseif cmd.type=="destroy" and cmd.target then
+        mode="destroy"
+        destroyTarget = cmd.target
+        ORBIT_ANGLE = 0
+        ORBIT_PHASE = 0
+        startFollowing()
+        chat("💀 [Zeus] DESTROYING "..cmd.target.DisplayName.." (Atomic Orbital)")
+    elseif cmd.type=="stop" then
+        stopFollowing()
+        chat("🛑 [Zeus] Stopped")
+    elseif cmd.type=="height" then
+        FLOAT_HEIGHT = cmd.val
+        chat("🌊 [Zeus] Height = "..cmd.val)
+    elseif cmd.type=="immune" then
+        immunePlayers[cmd.target]=true
+        chat("🖤 [Zeus] "..cmd.target.DisplayName.." immune")
+    elseif cmd.type=="unimmune" then
+        immunePlayers[cmd.target]=nil
+        chat("⚠️ [Zeus] "..cmd.target.DisplayName.." unimmune")
+    elseif cmd.type=="block" then
+        BLOCK_ENABLED = cmd.val
+        chat(cmd.val and "🛡️ [Zeus] Block ON" or "⚔️ [Zeus] Block OFF")
+    elseif cmd.type=="reset" then
+        if not resetUsed then
+            resetUsed=true
+            local char = player.Character
+            if char and char:FindFirstChild("Humanoid") then
+                char.Humanoid.Health = 0
+            end
+            chat("♻️ [Zeus] Reset executed")
+        else
+            chat("⚠️ [Zeus] Reset already used!")
+        end
+    elseif cmd.type=="predict" then
+        PREDICT_ENABLED = cmd.val
+        chat(PREDICT_ENABLED and "🔮 [Zeus] Predict ON" or "⚡ [Zeus] Predict OFF")
+    elseif cmd.type=="loopkill" then
+        local target = cmd.target
+        if target then
+            mode="attack"
+            attackTarget=target
+            loopKillTargetName=target.Name
+            ORBIT_ANGLE = 0
+            ORBIT_PHASE = 0
+            startFollowing()
+            chat("💀 [Zeus] Loopkill -> "..target.DisplayName)
+        end
+    elseif cmd.type=="unloopkill" then
+        stopFollowing()
+        loopKillTargetName=nil
+        mode="idle"
+        startFollowing()
+        chat("🛑 [Zeus] Unloopkill activated")
+    elseif cmd.type=="orbitradius" then
+        ORBIT_RADIUS = cmd.val
+        chat("🌀 [Zeus] Atomic orbital radius = "..ORBIT_RADIUS)
+    elseif cmd.type=="orbitspeed" then
+        ORBIT_SPEED = cmd.val
+        chat("⚡ [Zeus] Atomic orbital speed = "..ORBIT_SPEED)
+    end
+end
+--==========================================================--
+-- HELP COMMAND
+--==========================================================--
+local function sendHelp()
+    chat("📜 [Zeus] === COMMAND LIST (1/3) ===")
+    chat("▪ zeus idle | zeus stop")
+    chat("▪ zeus attack <name> | zeus height <num>")
+    chat("▪ zeus immune <name> | zeus unimmune <name>")
+    chat("📜 [Zeus] === COMMAND LIST (2/3) ===")
+    chat("▪ zeus block on/off | zeus reset")
+    chat("▪ zeus predict on/off | zeus loopkill <name>")
+    chat("▪ zeus unloopkill | zeus destroy <name>")
+    chat("📜 [Zeus] === COMMAND LIST (3/3) ===")
+    chat("▪ zeus destroyradius <num> | zeus destroyspeed <num>")
+    chat("▪ zeus orbitradius <num> | zeus orbitspeed <num>")
+    chat("▪ zeus help (this message)")
+end
+--==========================================================--
+-- CHAT LISTENER
+--==========================================================--
+local function onChat(plr,msg)
+    local m = msg:lower()
+    
+    if assigners[plr.Name] then
+        local t = m:match("^zeus%s+(.-)%s+controll$")
+        if t then
+            local found = findPlayerByFuzzy(t)
+            if found then
+                parentPlayer = found
+                chat("😈 [Zeus] Parent = "..found.DisplayName.." online ✅")
+            end
+            return
+        end
+    end
+    
+    if plr~=parentPlayer then return end
+    
+    if m=="zeus idle" then runCommand({type="idle"}) end
+    if m=="zeus stop" then runCommand({type="stop"}) end
+    if m=="zeus help" then sendHelp() end
+    
+    local a = m:match("^zeus attack%s+(.+)$")
+    if a then
+        local found = findPlayerByFuzzy(a)
+        if found then runCommand({type="attack",target=found})
+        else chat("⚠️ [Zeus] Player not found.") end
+    end
+    
+    local h = m:match("^zeus height%s+(%d+)$")
+    if h then runCommand({type="height",val=tonumber(h)}) end
+    
+    local im = m:match("^zeus immune%s+(.+)$")
+    if im then
+        local found = findPlayerByFuzzy(im)
+        if found then runCommand({type="immune",target=found}) end
+    end
+    
+    local uim = m:match("^zeus unimmune%s+(.+)$")
+    if uim then
+        local found = findPlayerByFuzzy(uim)
+        if found then runCommand({type="unimmune",target=found}) end
+    end
+    
+    if m=="zeus block on" then runCommand({type="block",val=true}) end
+    if m=="zeus block off" then runCommand({type="block",val=false}) end
+    
+    if m=="zeus reset" then
+        resetUsed=false
+        runCommand({type="reset"})
+    end
+    
+    if m=="zeus predict on" then runCommand({type="predict",val=true}) end
+    if m=="zeus predict off" then runCommand({type="predict",val=false}) end
+    
+    local lk = m:match("^zeus loopkill%s+(.+)$")
+    if lk then
+        local found = findPlayerByFuzzy(lk)
+        if found then runCommand({type="loopkill",target=found})
+        else chat("⚠️ [Zeus] Player not found for loopkill.") end
+    end
+    
+    if m=="zeus unloopkill" then runCommand({type="unloopkill"}) end
+    
+    local d = m:match("^zeus destroy%s+(.+)$")
+    if d then
+        local found = findPlayerByFuzzy(d)
+        if found then runCommand({type="destroy",val=true,target=found})
+        else chat("⚠️ [Zeus] Player not found for destroy.") end
+    end
+    
+    local dr = m:match("^zeus destroyradius%s+(%d+)$")
+    if dr then
+        DESTROY_RADIUS = tonumber(dr)
+        chat("💥 [Zeus] Destroy Radius = "..DESTROY_RADIUS)
+    end
+    
+    local ds = m:match("^zeus destroyspeed%s+(%d+)$")
+    if ds then
+        DESTROY_SPEED = tonumber(ds)/100
+        chat("⚡ [Zeus] Destroy Speed = "..DESTROY_SPEED)
+    end
+    
+    local orbRad = m:match("^zeus orbitradius%s+(%d+)$")
+    if orbRad then
+        runCommand({type="orbitradius", val=tonumber(orbRad)})
+    end
+    
+    local orbSpeed = m:match("^zeus orbitspeed%s+(%d+)$")
+    if orbSpeed then
+        runCommand({type="orbitspeed", val=tonumber(orbSpeed)})
+    end
+    
+    if m=="zeus destroy off" then
+        stopFollowing()
+    end
+end
+for _, p in ipairs(Players:GetPlayers()) do
+    p.Chatted:Connect(function(msg) onChat(p,msg) end)
+end
+Players.PlayerAdded:Connect(function(p)
+    p.Chatted:Connect(function(msg) onChat(p,msg) end)
+end)
+--==========================================================--
+-- LOOPKILL AUTO-RETARGET ON JOIN
+--==========================================================--
+Players.PlayerAdded:Connect(function(p)
+    if loopKillTargetName and p.Name==loopKillTargetName then
+        attackTarget=p
+        mode="attack"
+        ORBIT_ANGLE = 0
+        ORBIT_PHASE = 0
+        startFollowing()
+        chat("💀 [Zeus] Loopkill resumed on "..p.DisplayName)
+    end
+end)
+--==========================================================--
+-- RESPAWN HANDLER
+--==========================================================--
+player.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    attachDamageListener()
+    if lastCommand then runCommand(lastCommand) end
+    if loopKillTargetName then
+        local target=findPlayerByFuzzy(loopKillTargetName)
+        if target then
+            mode="attack"
+            attackTarget=target
+            ORBIT_ANGLE = 0
+            ORBIT_PHASE = 0
+            startFollowing()
+            chat("💀 [Zeus] Loopkill resumed on "..target.DisplayName)
+        end
+    end
+end)
+if player.Character then attachDamageListener() end
+--==========================================================--
+-- LOAD MESSAGE + COMMANDS
+--==========================================================--
+task.wait(1)
+chat("😈 [Zeus] Loaded ✅ (Atomic Orbital Mode)")
+chat("📜 Type 'ze
